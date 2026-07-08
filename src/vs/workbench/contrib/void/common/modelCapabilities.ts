@@ -16,6 +16,7 @@ export const defaultProviderSettings = {
 	openAI: {
 		apiKey: '',
 	},
+	openAICodex: {},
 	deepseek: {
 		apiKey: '',
 	},
@@ -82,6 +83,11 @@ export const defaultModelsOfProvider = {
 		// 'o1-mini',
 		// 'gpt-4o',
 		// 'gpt-4o-mini',
+	],
+	openAICodex: [
+		'gpt-5.4',
+		'gpt-5.4-mini',
+		'gpt-5.3-codex',
 	],
 	anthropic: [ // https://docs.anthropic.com/en/docs/about-claude/models
 		'claude-opus-4-0',
@@ -726,6 +732,56 @@ const openAISettings: VoidStaticProviderInfo = {
 	},
 	providerReasoningIOSettings: {
 		input: { includeInPayload: openAICompatIncludeInPayloadReasoning },
+	},
+}
+
+// ---------------- OPENAI CODEX SUBSCRIPTION ----------------
+const openAICodexModelOptions = {
+	'gpt-5.4': {
+		contextWindow: 272_000,
+		reservedOutputTokenSpace: 32_768,
+		cost: { input: 0, output: 0 },
+		downloadable: false,
+		supportsFIM: false,
+		supportsSystemMessage: 'developer-role',
+		reasoningCapabilities: { supportsReasoning: true, canTurnOffReasoning: true, canIOReasoning: true, reasoningSlider: { type: 'effort_slider', values: ['low', 'medium', 'high', 'xhigh'], default: 'medium' } },
+	},
+	'gpt-5.4-mini': {
+		contextWindow: 272_000,
+		reservedOutputTokenSpace: 32_768,
+		cost: { input: 0, output: 0 },
+		downloadable: false,
+		supportsFIM: false,
+		supportsSystemMessage: 'developer-role',
+		reasoningCapabilities: { supportsReasoning: true, canTurnOffReasoning: true, canIOReasoning: true, reasoningSlider: { type: 'effort_slider', values: ['low', 'medium', 'high', 'xhigh'], default: 'medium' } },
+	},
+	'gpt-5.3-codex': {
+		contextWindow: 272_000,
+		reservedOutputTokenSpace: 32_768,
+		cost: { input: 0, output: 0 },
+		downloadable: false,
+		supportsFIM: false,
+		supportsSystemMessage: 'developer-role',
+		reasoningCapabilities: { supportsReasoning: true, canTurnOffReasoning: true, canIOReasoning: true, reasoningSlider: { type: 'effort_slider', values: ['low', 'medium', 'high', 'xhigh'], default: 'medium' } },
+	},
+} as const satisfies { [s: string]: VoidStaticModelInfo }
+
+const openAICodexModelOptionsFallback = (modelName: string): VoidStaticModelInfo & { modelName: string, recognizedModelName: string } => {
+	const lower = modelName.toLowerCase()
+	const fallbackName: keyof typeof openAICodexModelOptions =
+		lower.includes('mini') ? 'gpt-5.4-mini'
+			: lower.includes('codex') ? 'gpt-5.3-codex'
+				: 'gpt-5.4'
+
+	return { modelName, recognizedModelName: fallbackName, ...openAICodexModelOptions[fallbackName] }
+}
+
+const openAICodexSettings: VoidStaticProviderInfo = {
+	modelOptions: openAICodexModelOptions,
+	modelOptionsFallback: (modelName) => {
+		const lower = modelName.toLowerCase()
+		if (lower.startsWith('gpt-') || lower.includes('codex')) return openAICodexModelOptionsFallback(modelName)
+		return null
 	},
 }
 
@@ -1453,6 +1509,7 @@ const openRouterSettings: VoidStaticProviderInfo = {
 
 const modelSettingsOfProvider: { [providerName in ProviderName]: VoidStaticProviderInfo } = {
 	openAI: openAISettings,
+	openAICodex: openAICodexSettings,
 	anthropic: anthropicSettings,
 	xAI: xAISettings,
 	gemini: geminiSettings,

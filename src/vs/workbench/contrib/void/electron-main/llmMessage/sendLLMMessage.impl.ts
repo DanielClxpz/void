@@ -12,6 +12,9 @@ import { MistralCore } from '@mistralai/mistralai/core.js';
 import { fimComplete } from '@mistralai/mistralai/funcs/fimComplete.js';
 import { Tool as GeminiTool, FunctionDeclaration, GoogleGenAI, ThinkingConfig, Schema, Type } from '@google/genai';
 import { GoogleAuth } from 'google-auth-library'
+import * as fs from 'fs';
+import * as path from 'path';
+import { homedir } from 'os';
 /* eslint-enable */
 
 import { AnthropicLLMChatMessage, GeminiLLMChatMessage, LLMChatMessage, LLMFIMMessage, ModelListParams, OllamaModelResponse, OnError, OnFinalMessage, OnText, RawToolCallObj, RawToolParamsObj } from '../../common/sendLLMMessageTypes.js';
@@ -55,6 +58,328 @@ export type ListParams_Internal<ModelResponse> = ModelListParams<ModelResponse>
 
 
 const invalidApiKeyMessage = (providerName: ProviderName) => `Invalid ${displayInfoOfProviderName(providerName).title} API key.`
+
+// ------------ OPENAI CODEX SUBSCRIPTION (HELPERS) ------------
+
+const OPENAI_CODEX_BACKEND_URL = 'https://chatgpt.com/backend-api/codex'
+const OPENAI_CODEX_REFRESH_TOKEN_URL = 'https://auth.openai.com/oauth/token'
+const OPENAI_CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann'
+const OPENAI_CODEX_CLIENT_ID_ENV_VAR = 'CODEX_APP_SERVER_LOGIN_CLIENT_ID'
+
+type CodexTokenData = {
+	id_token?: unknown;
+	access_token?: string;
+	refresh_token?: string;
+	account_id?: string;
+}
+
+type CodexAuthDotJson = {
+	auth_mode?: string;
+	tokens?: CodexTokenData;
+	last_refresh?: string;
+	[key: string]: unknown;
+}
+
+type CodexAuthContext = {
+	authDotJson: CodexAuthDotJson;
+	authFilePath: string;
+	accessToken: string;
+	accountId: string | undefined;
+	isFedrampAccount: boolean;
+}
+
+type CodexResponseContentItem = {
+	type: 'input_text' | 'output_text';
+	text: string;
+}
+
+type CodexResponseInputItem =
+	| { type: 'message'; role: 'user' | 'assistant'; content: CodexResponseContentItem[] }
+	| { type: 'function_call'; name: string; arguments: string; call_id: string }
+	| { type: 'function_call_output'; call_id: string; output: string }
+
+type CodexStreamEvent = {
+	type?: string;
+	delta?: string;
+	text?: string;
+	response?: { error?: { message?: string; code?: string } };
+	item?: { type?: string; role?: string; content?: CodexResponseContentItem[] };
+}
+
+const codexAuthFilePath = () => {
+	const authFileOverride = process.env['OPENAI_CODEX_AUTH_FILE']?.trim()
+	if (authFileOverride) return authFileOverride
+
+	const codexHome = process.env['CODEX_HOME']?.trim() || path.join(homedir(), '.codex')
+	return path.join(codexHome, 'auth.json')
+}
+
+const rawJwtString = (token: unknown): string | undefined => {
+	if (typeof token === 'string') return token
+	if (token && typeof token === 'object') {
+		const possibleRawJwt = (token as { raw_jwt?: unknown }).raw_jwt
+		if (typeof possibleRawJwt === 'string') return possibleRawJwt
+	}
+	return undefined
+}
+
+const decodeJwtPayload = (jwt: string): Record<string, any> | null => {
+	const payload = jwt.split('.')[1]
+	if (!payload) return null
+
+	try {
+		const normalized = payload.replace(/-/g, '+').replace(/_/g, '/')
+		const padded = normalized + '='.repeat((4 - normalized.length % 4) % 4)
+		return JSON.parse(Buffer.from(padded, 'base64').toString('utf8'))
+	} catch {
+		return null
+	}
+}
+
+const jwtExpiresAtMs = (jwt: string | undefined): number | null => {
+	if (!jwt) return null
+	const exp = decodeJwtPayload(jwt)?.exp
+	return typeof exp === 'number' ? exp * 1000 : null
+}
+
+const codexAuthClaims = (authDotJson: CodexAuthDotJson): Record<string, any> => {
+	const token = rawJwtString(authDotJson.tokens?.id_token) || authDotJson.tokens?.access_token
+	if (!token) return {}
+
+	const payload = decodeJwtPayload(token)
+	const nestedClaims = payload?.['https://api.openai.com/auth']
+	return nestedClaims && typeof nestedClaims === 'object' ? nestedClaims : {}
+}
+
+const shouldRefreshCodexAuth = (authDotJson: CodexAuthDotJson, forceRefresh: boolean) => {
+	if (forceRefresh) return true
+	const expiresAtMs = jwtExpiresAtMs(authDotJson.tokens?.access_token)
+	if (expiresAtMs === null) return false
+	return expiresAtMs <= Date.now() + 5 * 60 * 1000
+}
+
+const parseCodexErrorMessage = (body: string) => {
+	try {
+		const json = JSON.parse(body)
+		const message = json?.error?.message || json?.response?.error?.message || json?.message
+		return typeof message === 'string' && message.trim() ? message : null
+	} catch {
+		const trimmed = body.trim()
+		return trimmed ? trimmed : null
+	}
+}
+
+const readCodexAuthDotJson = async () => {
+	const authFilePath = codexAuthFilePath()
+	let authDotJson: CodexAuthDotJson
+	try {
+		authDotJson = JSON.parse(await fs.promises.readFile(authFilePath, 'utf8'))
+	} catch (error) {
+		throw new Error(`OpenAI Codex Subscription auth was not found. Run "codex login", then restart Void. Expected auth at ${authFilePath}.`)
+	}
+	return { authDotJson, authFilePath }
+}
+
+const refreshCodexAuth = async (authDotJson: CodexAuthDotJson, authFilePath: string) => {
+	const refreshToken = authDotJson.tokens?.refresh_token
+	if (!refreshToken) throw new Error(`OpenAI Codex Subscription auth is missing a refresh token. Run "codex login" again, then restart Void.`)
+
+	const response = await fetch(OPENAI_CODEX_REFRESH_TOKEN_URL, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({
+			client_id: process.env[OPENAI_CODEX_CLIENT_ID_ENV_VAR] || OPENAI_CODEX_CLIENT_ID,
+			grant_type: 'refresh_token',
+			refresh_token: refreshToken,
+		}),
+	})
+
+	if (!response.ok) {
+		const body = await response.text().catch(() => '')
+		throw new Error(`OpenAI Codex Subscription token refresh failed (${response.status}): ${parseCodexErrorMessage(body) || response.statusText}`)
+	}
+
+	const refreshResponse = await response.json() as { id_token?: string; access_token?: string; refresh_token?: string }
+	const refreshedAuthDotJson: CodexAuthDotJson = {
+		...authDotJson,
+		tokens: {
+			...authDotJson.tokens,
+			id_token: refreshResponse.id_token ?? authDotJson.tokens?.id_token,
+			access_token: refreshResponse.access_token ?? authDotJson.tokens?.access_token,
+			refresh_token: refreshResponse.refresh_token ?? authDotJson.tokens?.refresh_token,
+		},
+		last_refresh: new Date().toISOString(),
+	}
+
+	await fs.promises.writeFile(authFilePath, JSON.stringify(refreshedAuthDotJson, null, 2), 'utf8')
+	return refreshedAuthDotJson
+}
+
+const loadOpenAICodexAuth = async (forceRefresh = false): Promise<CodexAuthContext> => {
+	const { authDotJson: authDotJson_, authFilePath } = await readCodexAuthDotJson()
+	const authDotJson = authDotJson_.tokens?.refresh_token && shouldRefreshCodexAuth(authDotJson_, forceRefresh)
+		? await refreshCodexAuth(authDotJson_, authFilePath)
+		: authDotJson_
+
+	const accessToken = authDotJson.tokens?.access_token
+	if (!accessToken) throw new Error(`OpenAI Codex Subscription auth is missing a ChatGPT access token. Run "codex login", then restart Void.`)
+
+	const claims = codexAuthClaims(authDotJson)
+	const accountId = authDotJson.tokens?.account_id || claims.chatgpt_account_id
+	return {
+		authDotJson,
+		authFilePath,
+		accessToken,
+		accountId: typeof accountId === 'string' ? accountId : undefined,
+		isFedrampAccount: claims.chatgpt_account_is_fedramp === true,
+	}
+}
+
+const openAICodexAuthHeaders = (auth: CodexAuthContext): Record<string, string> => {
+	const headers: Record<string, string> = {
+		Authorization: `Bearer ${auth.accessToken}`,
+	}
+	if (auth.accountId) headers['ChatGPT-Account-ID'] = auth.accountId
+	if (auth.isFedrampAccount) headers['X-OpenAI-Fedramp'] = 'true'
+	return headers
+}
+
+const textFromLLMContent = (content: unknown): string => {
+	if (typeof content === 'string') return content
+	if (!Array.isArray(content)) return ''
+
+	return content.map(part => {
+		if (part && typeof part === 'object') {
+			const type = (part as { type?: unknown }).type
+			if (type === 'text' && typeof (part as { text?: unknown }).text === 'string') return (part as { text: string }).text
+			if (type === 'thinking' && typeof (part as { thinking?: unknown }).thinking === 'string') return (part as { thinking: string }).thinking
+		}
+		return ''
+	}).filter(Boolean).join('\n')
+}
+
+const codexMessageItem = (role: 'user' | 'assistant', text: string): CodexResponseInputItem | null => {
+	if (!text.trim()) return null
+	return {
+		type: 'message',
+		role,
+		content: [{ type: role === 'assistant' ? 'output_text' : 'input_text', text }],
+	}
+}
+
+const toOpenAICodexInput = (messages: LLMChatMessage[], separateSystemMessage: string | undefined) => {
+	const instructionParts = separateSystemMessage ? [separateSystemMessage] : []
+	const input: CodexResponseInputItem[] = []
+
+	for (const message of messages) {
+		if ('parts' in message) {
+			const text = message.parts.map(part => {
+				if ('text' in part && typeof part.text === 'string') return part.text
+				if ('functionResponse' in part) return part.functionResponse.response.output
+				if ('functionCall' in part) return JSON.stringify(part.functionCall)
+				return ''
+			}).filter(Boolean).join('\n')
+			const item = codexMessageItem(message.role === 'model' ? 'assistant' : 'user', text)
+			if (item) input.push(item)
+			continue
+		}
+
+		if (message.role === 'system' || message.role === 'developer') {
+			const text = textFromLLMContent(message.content)
+			if (text.trim()) instructionParts.push(text)
+			continue
+		}
+
+		if (message.role === 'tool') {
+			input.push({ type: 'function_call_output', call_id: message.tool_call_id, output: message.content })
+			continue
+		}
+
+		if (message.role === 'assistant') {
+			const text = textFromLLMContent(message.content)
+			const item = codexMessageItem('assistant', text)
+			if (item) input.push(item)
+
+			for (const toolCall of ('tool_calls' in message ? message.tool_calls ?? [] : [])) {
+				input.push({
+					type: 'function_call',
+					name: toolCall.function.name,
+					arguments: toolCall.function.arguments,
+					call_id: toolCall.id,
+				})
+			}
+			continue
+		}
+
+		if (message.role === 'user') {
+			if (Array.isArray(message.content)) {
+				const textParts: string[] = []
+				for (const part of message.content) {
+					if (part.type === 'text') textParts.push(part.text)
+					else if (part.type === 'tool_result') input.push({ type: 'function_call_output', call_id: part.tool_use_id, output: part.content })
+				}
+				const item = codexMessageItem('user', textParts.join('\n'))
+				if (item) input.push(item)
+			}
+			else {
+				const item = codexMessageItem('user', message.content)
+				if (item) input.push(item)
+			}
+		}
+	}
+
+	return { instructions: instructionParts.filter(part => part.trim()).join('\n\n'), input }
+}
+
+const extractTextFromCodexItem = (item: CodexStreamEvent['item']) => {
+	if (item?.type !== 'message' || !Array.isArray(item.content)) return ''
+	return item.content.map(part => {
+		if ((part.type === 'output_text' || part.type === 'input_text') && typeof part.text === 'string') return part.text
+		return ''
+	}).join('')
+}
+
+const processCodexSseEvent = (
+	rawEvent: string,
+	onEvent: (event: CodexStreamEvent) => void,
+) => {
+	const data = rawEvent
+		.split(/\r?\n/)
+		.filter(line => line.startsWith('data:'))
+		.map(line => line.slice('data:'.length).trimStart())
+		.join('\n')
+
+	if (!data || data === '[DONE]') return
+	onEvent(JSON.parse(data))
+}
+
+const readCodexSseStream = async (
+	response: Response,
+	onEvent: (event: CodexStreamEvent) => void,
+) => {
+	const reader = response.body?.getReader()
+	if (!reader) throw new Error('OpenAI Codex Subscription response did not include a stream body.')
+
+	const decoder = new TextDecoder()
+	let buffer = ''
+
+	while (true) {
+		const { value, done } = await reader.read()
+		buffer += decoder.decode(value, { stream: !done })
+
+		let separator = /\r?\n\r?\n/.exec(buffer)
+		while (separator) {
+			const rawEvent = buffer.slice(0, separator.index)
+			buffer = buffer.slice(separator.index + separator[0].length)
+			processCodexSseEvent(rawEvent, onEvent)
+			separator = /\r?\n\r?\n/.exec(buffer)
+		}
+
+		if (done) break
+	}
+
+	if (buffer.trim()) processCodexSseEvent(buffer, onEvent)
+}
 
 // ------------ OPENAI-COMPATIBLE (HELPERS) ------------
 
@@ -388,6 +713,113 @@ const _sendOpenAICompatibleChat = async ({ messages, onText, onFinalMessage, onE
 }
 
 
+// ------------ OPENAI CODEX SUBSCRIPTION ------------
+
+const sendOpenAICodexChat = async ({ messages, onText, onFinalMessage, onError, modelSelectionOptions, modelName: modelName_, _setAborter, providerName, chatMode, separateSystemMessage, overridesOfModel, mcpTools }: SendChatParams_Internal) => {
+	const {
+		modelName,
+		specialToolFormat,
+	} = getModelCapabilities(providerName, modelName_, overridesOfModel)
+
+	if (!specialToolFormat) {
+		const { newOnText, newOnFinalMessage } = extractXMLToolsWrapper(onText, onFinalMessage, chatMode, mcpTools)
+		onText = newOnText
+		onFinalMessage = newOnFinalMessage
+	}
+
+	const reasoningInfo = getSendableReasoningInfo('Chat', providerName, modelName_, modelSelectionOptions, overridesOfModel)
+	const reasoningPayload =
+		modelSelectionOptions?.reasoningEnabled === false
+			? { effort: 'none', summary: 'none' }
+			: reasoningInfo?.type === 'effort_slider_value'
+				? { effort: reasoningInfo.reasoningEffort, summary: 'auto' }
+				: null
+
+	const { instructions, input } = toOpenAICodexInput(messages, separateSystemMessage)
+	const requestBody = {
+		model: modelName,
+		instructions,
+		input,
+		tool_choice: 'auto',
+		parallel_tool_calls: false,
+		reasoning: reasoningPayload,
+		store: false,
+		stream: true,
+		include: [],
+		client_metadata: { source: 'void' },
+	}
+
+	const controller = new AbortController()
+	_setAborter(() => controller.abort())
+
+	try {
+		let auth = await loadOpenAICodexAuth()
+		const postCodexRequest = (authContext: CodexAuthContext) => fetch(`${OPENAI_CODEX_BACKEND_URL}/responses`, {
+			method: 'POST',
+			headers: {
+				...openAICodexAuthHeaders(authContext),
+				'Content-Type': 'application/json',
+				Accept: 'text/event-stream',
+			},
+			body: JSON.stringify(requestBody),
+			signal: controller.signal,
+		})
+
+		let response = await postCodexRequest(auth)
+		if (response.status === 401 && auth.authDotJson.tokens?.refresh_token) {
+			auth = await loadOpenAICodexAuth(true)
+			response = await postCodexRequest(auth)
+		}
+
+		if (!response.ok) {
+			const body = await response.text().catch(() => '')
+			throw new Error(`OpenAI Codex Subscription request failed (${response.status}): ${parseCodexErrorMessage(body) || response.statusText}`)
+		}
+
+		let fullTextSoFar = ''
+		let fullReasoningSoFar = ''
+		let completed = false
+
+		await readCodexSseStream(response, event => {
+			if (event.type === 'response.output_text.delta') {
+				fullTextSoFar += event.delta ?? ''
+				onText({ fullText: fullTextSoFar, fullReasoning: fullReasoningSoFar })
+			}
+			else if (event.type === 'response.reasoning_summary_text.delta' || event.type === 'response.reasoning_text.delta') {
+				fullReasoningSoFar += event.delta ?? ''
+				onText({ fullText: fullTextSoFar, fullReasoning: fullReasoningSoFar })
+			}
+			else if (event.type === 'response.output_item.done' && !fullTextSoFar) {
+				const text = extractTextFromCodexItem(event.item)
+				if (text) {
+					fullTextSoFar += text
+					onText({ fullText: fullTextSoFar, fullReasoning: fullReasoningSoFar })
+				}
+			}
+			else if (event.type === 'response.failed') {
+				const message = event.response?.error?.message || event.response?.error?.code || 'OpenAI Codex Subscription response failed.'
+				throw new Error(message)
+			}
+			else if (event.type === 'response.completed') {
+				completed = true
+			}
+		})
+
+		if (!completed) throw new Error('OpenAI Codex Subscription stream closed before response.completed.')
+
+		if (!fullTextSoFar && !fullReasoningSoFar) {
+			onError({ message: 'Void: Response from model was empty.', fullError: null })
+		}
+		else {
+			onFinalMessage({ fullText: fullTextSoFar, fullReasoning: fullReasoningSoFar, anthropicReasoning: null });
+		}
+	} catch (error) {
+		if (error instanceof Error && error.name === 'AbortError') return
+		onError({ message: error + '', fullError: error instanceof Error ? error : null });
+	}
+}
+
+
 
 type OpenAIModel = {
 	id: string;
@@ -395,6 +827,41 @@ type OpenAIModel = {
 	object: 'model';
 	owned_by: string;
 }
+
+const _openAICodexList = async ({ onSuccess: onSuccess_, onError: onError_ }: ListParams_Internal<OpenAIModel>) => {
+	try {
+		let auth = await loadOpenAICodexAuth()
+		const getModels = (authContext: CodexAuthContext) => fetch(`${OPENAI_CODEX_BACKEND_URL}/models?client_version=0.99.0`, {
+			headers: {
+				...openAICodexAuthHeaders(authContext),
+				Accept: 'application/json',
+			},
+		})
+
+		let response = await getModels(auth)
+		if (response.status === 401 && auth.authDotJson.tokens?.refresh_token) {
+			auth = await loadOpenAICodexAuth(true)
+			response = await getModels(auth)
+		}
+
+		if (!response.ok) {
+			const body = await response.text().catch(() => '')
+			throw new Error(`OpenAI Codex Subscription model list failed (${response.status}): ${parseCodexErrorMessage(body) || response.statusText}`)
+		}
+
+		const json = await response.json() as { models?: { slug?: string; id?: string; display_name?: string }[] } | { slug?: string; id?: string; display_name?: string }[]
+		const modelInfos = Array.isArray(json) ? json : json.models ?? []
+		const models = modelInfos
+			.map(model => model.slug || model.id || model.display_name)
+			.filter((modelId): modelId is string => !!modelId)
+			.map(id => ({ id, created: 0, object: 'model' as const, owned_by: 'openai' }))
+
+		onSuccess_({ models })
+	} catch (error) {
+		onError_({ error: error + '' })
+	}
+}
+
 const _openaiCompatibleList = async ({ onSuccess: onSuccess_, onError: onError_, settingsOfProvider, providerName }: ListParams_Internal<OpenAIModel>) => {
 	const onSuccess = ({ models }: { models: OpenAIModel[] }) => {
 		onSuccess_({ models })
@@ -864,6 +1331,11 @@ export const sendLLMMessageToProviderImplementation = {
 		sendChat: (params) => _sendOpenAICompatibleChat(params),
 		sendFIM: null,
 		list: null,
+	},
+	openAICodex: {
+		sendChat: (params) => sendOpenAICodexChat(params),
+		sendFIM: null,
+		list: (params) => _openAICodexList(params),
 	},
 	xAI: {
 		sendChat: (params) => _sendOpenAICompatibleChat(params),
