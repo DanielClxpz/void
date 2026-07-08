@@ -20,6 +20,7 @@ import { getSendableReasoningInfo, getModelCapabilities, getProviderCapabilities
 import { extractReasoningWrapper, extractXMLToolsWrapper } from './extractGrammar.js';
 import { availableTools, InternalToolInfo } from '../../common/prompt/prompts.js';
 import { generateUuid } from '../../../../../base/common/uuid.js';
+import { sendOpenAICodexChat } from './sendCodexResponses.js';
 
 const getGoogleApiKey = async () => {
 	// module‑level singleton
@@ -862,6 +863,11 @@ export const sendLLMMessageToProviderImplementation = {
 	},
 	openAI: {
 		sendChat: (params) => _sendOpenAICompatibleChat(params),
+		sendFIM: null,
+		list: null,
+	},
+	openAICodex: {
+		sendChat: (params) => sendOpenAICodexChat(params),
 		sendFIM: null,
 		list: null,
 	},

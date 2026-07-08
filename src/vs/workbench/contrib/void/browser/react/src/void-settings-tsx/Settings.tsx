@@ -734,6 +734,10 @@ export const SettingsForProvider = ({ providerName, showProviderTitle, showProvi
 				/>
 			})}
 
+			{settingNames.length === 0 ? <div className='py-1 px-3 opacity-50 text-sm'>
+				<ChatMarkdownRender string={subTextMdOfProviderName(providerName)} chatMessageLocation={undefined} />
+			</div> : null}
+
 			{showProviderSuggestions && needsModel ?
 				providerName === 'ollama' ?
 					<WarningBox className="pl-2 mb-4" text={`Please install an Ollama model. We'll auto-detect it.`} />

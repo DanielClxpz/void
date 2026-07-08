@@ -16,6 +16,8 @@ export const defaultProviderSettings = {
 	openAI: {
 		apiKey: '',
 	},
+	openAICodex: {
+	},
 	deepseek: {
 		apiKey: '',
 	},
@@ -82,6 +84,12 @@ export const defaultModelsOfProvider = {
 		// 'o1-mini',
 		// 'gpt-4o',
 		// 'gpt-4o-mini',
+	],
+	openAICodex: [ // https://developers.openai.com/codex/models
+		'gpt-5.5',
+		'gpt-5.4',
+		'gpt-5.4-mini',
+		'gpt-5.3-codex-spark',
 	],
 	anthropic: [ // https://docs.anthropic.com/en/docs/about-claude/models
 		'claude-opus-4-0',
@@ -726,6 +734,72 @@ const openAISettings: VoidStaticProviderInfo = {
 	},
 	providerReasoningIOSettings: {
 		input: { includeInPayload: openAICompatIncludeInPayloadReasoning },
+	},
+}
+
+// ---------------- OPENAI CODEX (CHATGPT SUBSCRIPTION AUTH) ----------------
+const openAICodexReasoningCapabilities = {
+	supportsReasoning: true,
+	canTurnOffReasoning: true,
+	canIOReasoning: true,
+	reasoningReservedOutputTokenSpace: 65_536,
+	reasoningSlider: { type: 'effort_slider', values: ['minimal', 'low', 'medium', 'high', 'xhigh'], default: 'medium' },
+} as const satisfies VoidStaticModelInfo['reasoningCapabilities']
+
+const openAICodexModelOptions = {
+	'gpt-5.5': {
+		contextWindow: 1_047_576,
+		reservedOutputTokenSpace: 65_536,
+		cost: { input: 0, output: 0 },
+		downloadable: false,
+		supportsFIM: false,
+		specialToolFormat: 'openai-style',
+		supportsSystemMessage: 'separated',
+		reasoningCapabilities: openAICodexReasoningCapabilities,
+	},
+	'gpt-5.4': {
+		contextWindow: 1_047_576,
+		reservedOutputTokenSpace: 65_536,
+		cost: { input: 0, output: 0 },
+		downloadable: false,
+		supportsFIM: false,
+		specialToolFormat: 'openai-style',
+		supportsSystemMessage: 'separated',
+		reasoningCapabilities: openAICodexReasoningCapabilities,
+	},
+	'gpt-5.4-mini': {
+		contextWindow: 1_047_576,
+		reservedOutputTokenSpace: 32_768,
+		cost: { input: 0, output: 0 },
+		downloadable: false,
+		supportsFIM: false,
+		specialToolFormat: 'openai-style',
+		supportsSystemMessage: 'separated',
+		reasoningCapabilities: openAICodexReasoningCapabilities,
+	},
+	'gpt-5.3-codex-spark': {
+		contextWindow: 1_047_576,
+		reservedOutputTokenSpace: 32_768,
+		cost: { input: 0, output: 0 },
+		downloadable: false,
+		supportsFIM: false,
+		specialToolFormat: 'openai-style',
+		supportsSystemMessage: 'separated',
+		reasoningCapabilities: openAICodexReasoningCapabilities,
+	},
+} as const satisfies { [s: string]: VoidStaticModelInfo }
+
+const openAICodexSettings: VoidStaticProviderInfo = {
+	modelOptions: openAICodexModelOptions,
+	modelOptionsFallback: (modelName) => {
+		const lower = modelName.toLowerCase()
+		let fallbackName: keyof typeof openAICodexModelOptions | null = null
+		if (lower.includes('gpt-5.5')) fallbackName = 'gpt-5.5'
+		else if (lower.includes('gpt-5.4-mini')) fallbackName = 'gpt-5.4-mini'
+		else if (lower.includes('gpt-5.4')) fallbackName = 'gpt-5.4'
+		else if (lower.includes('spark')) fallbackName = 'gpt-5.3-codex-spark'
+		if (fallbackName) return { modelName: fallbackName, recognizedModelName: fallbackName, ...openAICodexModelOptions[fallbackName] }
+		return null
 	},
 }
 
@@ -1453,6 +1527,7 @@ const openRouterSettings: VoidStaticProviderInfo = {
 
 const modelSettingsOfProvider: { [providerName in ProviderName]: VoidStaticProviderInfo } = {
 	openAI: openAISettings,
+	openAICodex: openAICodexSettings,
 	anthropic: anthropicSettings,
 	xAI: xAISettings,
 	gemini: geminiSettings,
